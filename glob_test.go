@@ -1087,13 +1087,27 @@ func TestTailAlts(t *testing.T) {
 			sep: []rune{'/'},
 		},
 		{
-			// Not a tail alt: something follows it.
-			pat:   "{a,b}c",
-			state: true,
+			// Not a tail alt until the `c` is distributed into it.
+			pat: "{a,b}c",
 		},
 		{
 			// A tail alt, but a branch keeps a non-terminal star.
 			pat:   "{a*b*c,d}",
+			state: true,
+		},
+		{
+			// Distributed however many alternatives the group has: the
+			// rest folds into a single matcher.
+			pat: "{" + strings.Repeat("a,", 99) + "a}/**",
+			sep: []rune{'/'},
+		},
+		{
+			// Distributed: the rest is as long as the limit allows.
+			pat: "{a,b}" + strings.Repeat("?", maxDistributedMatchers),
+		},
+		{
+			// Not distributed: the rest is too long to copy.
+			pat:   "{a,b}" + strings.Repeat("?", maxDistributedMatchers+1),
 			state: true,
 		},
 	} {
@@ -1104,6 +1118,99 @@ func TestTailAlts(t *testing.T) {
 				test.pat, p.state, test.state, p.m,
 			)
 		}
+	}
+}
+
+// TestDistribute verifies which groups of alternatives distribute fills with
+// the rest of the pattern, so that they fold into tail alts, and which groups
+// it leaves in the middle of the pattern.
+func TestDistribute(t *testing.T) {
+	for _, test := range []struct {
+		name     string
+		pat      string
+		globstar bool
+		want     string
+	}{
+		{
+			name: "literal rest",
+			pat:  "{a,b}c",
+			want: `{"ac"|"bc"}$`,
+		},
+		{
+			name: "group that opens the pattern",
+			pat:  "{,**/}x/**",
+			want: `{prefix("x/")|contains("/x/")}$`,
+		},
+		{
+			name: "group inside the pattern",
+			pat:  "src/{cmd,pkg}/**",
+			want: `["src/"·{prefix("cmd/")|prefix("pkg/")}$]`,
+		},
+		{
+			name: "nested group",
+			pat:  "{a,{b,c}}d",
+			want: `{"ad"|{"bd"|"cd"}$}$`,
+		},
+		{
+			// Only the last group is distributed.
+			name: "two groups",
+			pat:  "{a,b}{c,d}e",
+			want: `[{"a"|"b"}·{"ce"|"de"}$]`,
+		},
+		{
+			// The globstar mode rewrites `**/` into a leading `{**/,}`.
+			name:     "globstar",
+			pat:      "**/x/**",
+			globstar: true,
+			want:     `{contains("/x/")|prefix("x/")}$`,
+		},
+		{
+			// A star before the group, but no `**` after it.
+			name: "star before the group",
+			pat:  "*{a,b}*c",
+			want: `[*(/)·{prefix_suffix("a","c")|prefix_suffix("b","c")}$]`,
+		},
+		{
+			// The `**` folds into a shaped matcher: it saves no restart
+			// points, so it has none to discard.
+			name: "star before the group and folded separator-free star after it",
+			pat:  "*{a,b}**c",
+			want: `[*(/)·{prefix_suffix("a","c")|prefix_suffix("b","c")}$]`,
+		},
+		{
+			name: "star before the group and terminal separator-free star after it",
+			pat:  "*{a,b}**",
+			want: `[*(/)·{prefix("a")|prefix("b")}$]`,
+		},
+		{
+			// The `**` after the group must keep discarding the restart
+			// points of the star before it.
+			name: "star before the group and separator-free star after it",
+			pat:  "*{a,b}**c*d",
+			want: `[*(/)·{"a"|"b"}·*·prefix_suffix("c","d")]`,
+		},
+		{
+			name: "group nested in a group that stays in the middle",
+			pat:  "*{x{b,c}d,y}**z*w",
+			want: `[*(/)·{["x"·{"b"|"c"}·"d"]|"y"}·*·prefix_suffix("z","w")]`,
+		},
+		{
+			// Moved into the alternatives, the star would stay non-terminal
+			// in each of them: the group would stay stateful.
+			name: "star before the last matcher of the rest",
+			pat:  "{a,b}*c*d",
+			want: `[{"a"|"b"}·*(/)·prefix_suffix("c","d")]`,
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			c := Compiler{Separators: []rune{'/'}, Globstar: test.globstar}
+
+			got := must(c.Compile(test.pat)).m.String()
+
+			if got != test.want {
+				t.Errorf("%q compiles to %s; want %s", test.pat, got, test.want)
+			}
+		})
 	}
 }
 

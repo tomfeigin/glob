@@ -361,6 +361,13 @@ func parseRange(lex *syntax.Lexer) (matcher, error) {
 	}
 }
 
+// The passes below rewrite the matcher tree in place. A sequence or a group of
+// alternatives belongs to one parent, but any other matcher may be shared:
+// [appendRest] copies the rest of a sequence into several alternatives. So a
+// pass replaces such a matcher instead of changing it. The one exception is
+// the star, whose hints [annotateStars] sets in place: appendRest gives every
+// alternative stars of its own.
+
 // simplify rewrites the freshly parsed tree into its canonical shape, bottom
 // up: the sequences are normalized (see [normalizeSequence]), and a sequence
 // or a group of alternatives with a single child is replaced by the child,
@@ -580,12 +587,91 @@ func splitGlobstar(v []matcher, i int, sep []rune) (sepText, rest string, ok boo
 	return text.Text[:w], text.Text[w:], true
 }
 
+// maxDistributedMatchers bounds the length of the rest that [distribute]
+// copies into every alternative of a group. A group is distributed at most
+// once, so the copies stay linear in the pattern size, however many
+// alternatives a group has.
+const maxDistributedMatchers = 64
+
+// distribute moves the rest of the terminal sequence ms, as [foldTail] left
+// it, into every alternative of its last group, and specializes the group, so
+// that the group ends the pattern:
+//
+//	["a"·{"b"|"c"}·prefix("d")]  =>  ["a"·{prefix("bd")|prefix("cd")}]
+//
+// The concatenation distributes over the alternation, so the pattern matches
+// the same strings. But each alternative is now a tail that folds into a
+// shaped matcher, and [foldTailAlts] can then match the group with no
+// backtracking state. Otherwise a group that opens the pattern, as in the
+// `{**/,}x` idiom or the [Compiler.Globstar] rewrite, keeps the whole pattern
+// stateful.
+//
+// The rest stays where it is when a star precedes its last matcher. Such a
+// star stopped [foldTail] and would stay non-terminal in every alternative,
+// so the group would stay stateful. A separator-free one would also lose its
+// star resets: in an alternative it may discard only the restart points born
+// there (see [matchContext.starsFloor]), and `*{a,b}**c*d` would go quadratic.
+//
+// The rest also stays when it is longer than [maxDistributedMatchers].
+func distribute(ms []matcher) []matcher {
+	i := lastAlt(ms)
+	if i < 0 || i == len(ms)-1 {
+		return ms
+	}
+	alt, rest := ms[i].(altMatcher), ms[i+1:]
+	if len(rest) > maxDistributedMatchers || slices.ContainsFunc(rest[:len(rest)-1], isStar) {
+		return ms
+	}
+	appendRest(alt, rest)
+	ms[i] = specialize(alt, true)
+	return ms[:i+1]
+}
+
+func isStar(m matcher) bool {
+	_, ok := m.(*starMatcher)
+	return ok
+}
+
+// lastAlt returns the index of the last group of alternatives in ms, or -1
+// if there is none.
+func lastAlt(ms multiMatcher) int {
+	for i := len(ms) - 1; i >= 0; i-- {
+		if _, ok := ms[i].(altMatcher); ok {
+			return i
+		}
+	}
+	return -1
+}
+
+// appendRest appends rest to every alternative of alt, in place. Each
+// alternative gets stars of its own: [annotateStars] sets the hints of each
+// star in place.
+func appendRest(alt altMatcher, rest []matcher) {
+	for i, c := range alt {
+		seq := make([]matcher, 0, 1+len(rest))
+		seq = append(seq, c)
+		for _, r := range rest {
+			if star, ok := r.(*starMatcher); ok {
+				s := *star
+				r = &s
+			}
+			seq = append(seq, r)
+		}
+		if seq = normalizeSequence(seq); len(seq) == 1 {
+			alt[i] = seq[0]
+		} else {
+			alt[i] = multiMatcher(seq)
+		}
+	}
+}
+
 // specialize rewrites the terminal sub-sequences of the simplified matcher
 // tree into the shaped matchers -- [prefixMatcher], [suffixMatcher],
 // [prefixSuffixMatcher] and [containsMatcher]; see [foldTail] for the
 // rewrites. The tail flag tells whether nothing follows m in the pattern;
 // only there the rewrites apply, since a shaped matcher consumes the whole
-// remainder of the input.
+// remainder of the input. [distribute] makes the last group of a terminal
+// sequence a tail too.
 func specialize(m matcher, tail bool) matcher {
 	switch v := m.(type) {
 	case altMatcher:
@@ -602,7 +688,7 @@ func specialize(m matcher, tail bool) matcher {
 		if !tail {
 			return v
 		}
-		ms := foldTail([]matcher(v))
+		ms := distribute(foldTail([]matcher(v)))
 		if len(ms) == 1 {
 			return ms[0]
 		}
